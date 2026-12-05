@@ -1,26 +1,34 @@
 # mtm-gh-runner
 
-A Linux x86-64 runner launcher and GitHub Actions runner image. The npm package requires glibc 2.35 or later.
+Run GitHub Actions jobs on a Linux x86-64 host with Docker, GitHub CLI (`gh`), and glibc 2.35 or later. Authenticate `gh` with a token scoped to the target repository with `Administration: write` permission.
 
-## Install
+## Start a runner
 
-```sh
-npm install --global mtm-gh-runner
-```
-
-The host needs Docker and GitHub CLI (`gh`). Set `GH_TOKEN` to a fine-grained token with `Administration: write` on the target repository. Keep that token scoped to the intended repository, then set:
+Copy this block to start one foreground runner for `codeh007/gomtm`. It uses `curl`, `sha256sum`, and `tar` to install the prebuilt launcher. Press Ctrl+C to stop.
 
 ```sh
-export GH_TOKEN
-export MTM_GH_RUNNER_REPOSITORY=owner/repo
-export MTM_GH_RUNNER_LABELS=self-hosted,linux,x64
+sh -eu <<'SH'
+version=0.3.5
+directory="${XDG_DATA_HOME:-$HOME/.local/share}/mtm-gh-runner/$version"
+mkdir -p "$directory"
+cd "$directory"
+base="https://github.com/codeh007/mtm-gh-runner/releases/download/v$version"
+archive="mtm-gh-runner-$version.tgz"
+curl -fsSLO "$base/$archive"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum --check SHA256SUMS
+tar -xzf "$archive" package/dist/mtm-gh-runner package/dist/THIRD_PARTY_LICENSES.json
+export MTM_GH_RUNNER_REPOSITORY=codeh007/gomtm
+export MTM_GH_RUNNER_LABELS=self-hosted,linux,x64,gomtm
 export MTM_GH_RUNNER_GROUP_ID=1
-mtm-gh-runner run
+export MTM_GH_RUNNER_CONCURRENCY=1
+exec ./package/dist/mtm-gh-runner run
+SH
 ```
 
-Set `MTM_GH_RUNNER_GROUP_ID` to a runner group available to the target repository. Set labels to match the target repository's workflows. For gomtm, use `self-hosted,linux,x64,gomtm` and group ID `1`.
+For another repository, change the repository name, runner group ID, and labels to match its workflows. Set `MTM_GH_RUNNER_CONCURRENCY` to the number of slots you want, or omit it to size the runner from host CPU and memory.
 
-`MTM_GH_RUNNER_CONCURRENCY` optionally fixes the number of runner slots. Without it, the launcher sizes slots from available CPU and memory.
+For npm installations, run `npm install --global mtm-gh-runner`, then use the same environment variables and run `mtm-gh-runner run`.
 
 The launcher uses the host `gh` credentials only to request just-in-time runner configuration and remove runner registrations. It does not pass `GH_TOKEN` to jobs. Jobs run in privileged Docker-in-Docker containers, so use this runner only for repositories whose workflows you trust. Job containers do not receive the host Docker socket. Per-slot tool caches persist between jobs.
 
@@ -38,7 +46,7 @@ Image tags match the Cargo and npm versions. Keep published tags available for c
 
 Keep the GHCR package public. If the standalone repository does not inherit write access, grant `codeh007/mtm-gh-runner` the **Write** role under [Manage Actions access](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility#ensuring-workflow-access-to-your-package).
 
-Push one `vX.Y.Z` tag at a time. The tag must match the Cargo and npm versions. The [publish workflow](.github/workflows/publish.yml) builds and tests both candidates, publishes the amd64 image, and verifies that an anonymous pull matches the tag's commit before publishing to npm. A rerun reuses a matching image and skips npm publishing if the registry already has the same tarball integrity.
+Push one `vX.Y.Z` tag at a time. The tag must match the Cargo and npm versions. The [publish workflow](.github/workflows/publish.yml) verifies the public amd64 image against the tagged commit, then attaches the tested launcher archive and `SHA256SUMS` to the GitHub Release. The npm package uses the same archive.
 
 Set the `NPM_TOKEN` Actions secret to an unexpired [npm granular access token](https://docs.npmjs.com/creating-and-viewing-access-tokens/) with publish permission for `mtm-gh-runner` and **Bypass 2FA** enabled. Rotate it before expiry.
 
