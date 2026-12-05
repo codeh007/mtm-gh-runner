@@ -26,7 +26,8 @@ jobs:
       NPM_REGISTRY: https://registry.npmjs.org
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'push'
+        with:
+          ref: ${{ github.sha }}
       - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30
         if: github.event_name == 'push'
         with:
@@ -197,14 +198,21 @@ jobs:
           cd "$(dirname "$TARBALL")"
           archive="$(basename "$TARBALL")"
           sha256sum "$archive" > SHA256SUMS
+          binary=mtm-gh-runner-linux-x86_64
+          tar -xOzf "$archive" package/dist/mtm-gh-runner > "$binary"
+          tar -xOzf "$archive" package/dist/THIRD_PARTY_LICENSES.json > THIRD_PARTY_LICENSES.json
+          digest="$(sha256sum "$binary" | cut -d ' ' -f 1)"
+          sed -e "s/@VERSION@/$VERSION/g" -e "s/@SHA256@/$digest/g" \
+            "$GITHUB_WORKSPACE/scripts/start.sh.in" > start.sh
+          assets=("$archive" SHA256SUMS "$binary" start.sh THIRD_PARTY_LICENSES.json)
           tag="v$VERSION"
           test "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" = "$REVISION"
           release="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')"
           if [[ -z "$release" ]]; then
-            gh release create "$tag" "$archive" SHA256SUMS --verify-tag --title "$tag" --notes ''
+            gh release create "$tag" "${assets[@]}" --verify-tag --title "$tag" --notes ''
           else
             missing=()
-            for asset in "$archive" SHA256SUMS; do
+            for asset in "${assets[@]}"; do
               id="$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .id' <<< "$release")"
               if [[ -z "$id" ]]; then
                 missing+=("$asset")

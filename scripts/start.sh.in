@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+{
+  set -eu
+  : "${MTM_GH_RUNNER_REPOSITORY:?export MTM_GH_RUNNER_REPOSITORY=owner/repo}"
+  export MTM_GH_RUNNER_LABELS="${MTM_GH_RUNNER_LABELS:-self-hosted,linux,x64,${MTM_GH_RUNNER_REPOSITORY##*/}}"
+  export MTM_GH_RUNNER_GROUP_ID="${MTM_GH_RUNNER_GROUP_ID:-1}"
+  export MTM_GH_RUNNER_CONCURRENCY="${MTM_GH_RUNNER_CONCURRENCY:-1}"
+
+  directory="${XDG_DATA_HOME:-$HOME/.local/share}/mtm-gh-runner/@VERSION@"
+  mkdir -p "$directory"
+  cd "$directory"
+  download=$(mktemp .mtm-gh-runner.XXXXXXXX)
+  trap 'rm -f -- "$download"' EXIT
+  curl -fsSL 'https://github.com/codeh007/mtm-gh-runner/releases/download/v@VERSION@/mtm-gh-runner-linux-x86_64' -o "$download"
+  printf '%s  %s\n' '@SHA256@' "$download" | sha256sum --check --quiet
+  chmod 755 "$download"
+  mv -f -- "$download" mtm-gh-runner
+  exec ./mtm-gh-runner run
+}
