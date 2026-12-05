@@ -7,7 +7,9 @@ Run GitHub Actions jobs on a Linux x86-64 host with Docker, GitHub CLI (`gh`), a
 Start one foreground runner for your repository. Press Ctrl+C to stop.
 
 ```sh
-export MTM_GH_RUNNER_REPOSITORY=codeh007/gomtm && curl -fsSL https://github.com/codeh007/mtm-gh-runner/releases/latest/download/start.sh | bash
+export MTM_GH_RUNNER_REPOSITORY=codeh007/gomtm \
+export MTM_GH_RUNNER_CONCURRENCY=3 \
+&& curl -fsSL https://github.com/codeh007/mtm-gh-runner/releases/latest/download/start.sh | bash
 ```
 
 The script downloads and verifies the latest launcher. It defaults to group `1`, one slot, and the labels `self-hosted,linux,x64,<repository-name>`. To override these defaults, export `MTM_GH_RUNNER_GROUP_ID`, `MTM_GH_RUNNER_CONCURRENCY`, or `MTM_GH_RUNNER_LABELS` before starting.
