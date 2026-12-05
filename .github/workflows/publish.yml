@@ -17,7 +17,7 @@ jobs:
     if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-22.04
     permissions:
-      contents: read
+      contents: write
       actions: read
       packages: write
     env:
@@ -110,6 +110,7 @@ jobs:
             '
       - name: Check npm publication state
         id: npm
+        continue-on-error: true
         run: |
           set -euo pipefail
           metadata="$RUNNER_TEMP/npm-metadata.json"
@@ -159,8 +160,8 @@ jobs:
             200) echo "Reusing existing image at $IMAGE" ;;
             404)
               jq -e '.errors | length > 0 and all(.code == "MANIFEST_UNKNOWN")' "$manifest" > /dev/null
-              if [[ "$NPM_STATE" == published ]]; then
-                echo "::error::npm mtm-gh-runner@$VERSION is already published but $IMAGE is missing"
+              if [[ "$NPM_STATE" != publish ]]; then
+                echo "::error::cannot confirm npm mtm-gh-runner@$VERSION is unpublished while $IMAGE is missing"
                 exit 1
               fi
               push_config="$(mktemp -d)"
@@ -187,6 +188,40 @@ jobs:
           if [[ "$IMAGE_PUSHED" == true ]]; then
             test "$(docker image inspect --format '{{.Id}}' "$IMAGE")" = "$(docker image inspect --format '{{.Id}}' "$IMAGE_CANDIDATE")"
           fi
+      - name: Publish the verified standalone CLI on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd "$(dirname "$TARBALL")"
+          archive="$(basename "$TARBALL")"
+          sha256sum "$archive" > SHA256SUMS
+          tag="v$VERSION"
+          test "$(gh api "repos/$GH_REPO/commits/tags/$tag" --jq .sha)" = "$REVISION"
+          release="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" | jq -c --arg tag "$tag" '.[] | select(.tag_name == $tag)')"
+          if [[ -z "$release" ]]; then
+            gh release create "$tag" "$archive" SHA256SUMS --verify-tag --title "$tag" --notes ''
+          else
+            missing=()
+            for asset in "$archive" SHA256SUMS; do
+              id="$(jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .id' <<< "$release")"
+              if [[ -z "$id" ]]; then
+                missing+=("$asset")
+              else
+                gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" | cmp "$asset" -
+              fi
+            done
+            if (( ${#missing[@]} )); then
+              gh release upload "$tag" "${missing[@]}"
+            fi
+            if [[ "$(jq -r .draft <<< "$release")" == true ]]; then
+              gh release edit "$tag" --draft=false
+            fi
+          fi
+      - name: Require verified npm publication state
+        if: steps.npm.outcome == 'failure'
+        run: exit 1
       - name: Publish npm CLI
         if: steps.npm.outputs.state == 'publish'
         env:
