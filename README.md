@@ -14,6 +14,8 @@ export MTM_GH_RUNNER_CONCURRENCY=4 \
 
 The script downloads and verifies the latest launcher. It defaults to group `1`, one slot, and the labels `self-hosted,linux,x64,<repository-name>`. To override these defaults, export `MTM_GH_RUNNER_GROUP_ID`, `MTM_GH_RUNNER_CONCURRENCY`, or `MTM_GH_RUNNER_LABELS` before starting.
 
+`MTM_GH_RUNNER_CPU_POLICY` defaults to `shared`, preserving the previous CPU visibility. Set it to `partition` before startup to divide the CPUs allowed to the launcher evenly among configured runner slots. Each slot's Runner and Docker-in-Docker containers receive the same CPU set. Restart only after active jobs have finished.
+
 You can also [download the Linux x86-64 executable](https://github.com/codeh007/mtm-gh-runner/releases/latest/download/mtm-gh-runner-linux-x86_64) directly. Make it executable with `chmod +x`, set the repository, group and labels, and run it with the `run` argument.
 
 For npm installations, run `npm install --global mtm-gh-runner`, then use the same environment variables and run `mtm-gh-runner run`.
