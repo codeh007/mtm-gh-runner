@@ -14,6 +14,95 @@ const PREFIX: &str = "mtm-gh-runner";
 const CPU_SHARES: &str = "512";
 const LOCK: &str = "/tmp/mtm-gh-runner.lock";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuPolicy {
+    Shared,
+    Partition,
+}
+
+impl CpuPolicy {
+    fn parse(value: Option<&str>) -> Result<Self> {
+        match value.unwrap_or("shared") {
+            "shared" => Ok(Self::Shared),
+            "partition" => Ok(Self::Partition),
+            value => Err(format!(
+                "MTM_GH_RUNNER_CPU_POLICY={value}: want shared or partition"
+            )),
+        }
+    }
+}
+
+fn cpu_policy() -> Result<CpuPolicy> {
+    match std::env::var("MTM_GH_RUNNER_CPU_POLICY") {
+        Ok(value) => CpuPolicy::parse(Some(&value)),
+        Err(std::env::VarError::NotPresent) => CpuPolicy::parse(None),
+        Err(std::env::VarError::NotUnicode(_)) => CpuPolicy::parse(Some("<non-Unicode value>")),
+    }
+}
+
+fn parse_cpu_list(value: &str) -> Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in value.split(',') {
+        let invalid = || format!("invalid allowed CPU list: {value}");
+        if let Some((first, last)) = part.split_once('-') {
+            let first = first.parse::<usize>().map_err(|_| invalid())?;
+            let last = last.parse::<usize>().map_err(|_| invalid())?;
+            if first > last {
+                return Err(invalid());
+            }
+            cpus.extend(first..=last);
+        } else {
+            cpus.push(part.parse::<usize>().map_err(|_| invalid())?);
+        }
+    }
+    cpus.sort_unstable();
+    if cpus.is_empty() || cpus.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(format!("invalid allowed CPU list: {value}"));
+    }
+    Ok(cpus)
+}
+
+fn partition_cpu_sets(allowed: &[usize], slots: usize) -> Result<Vec<String>> {
+    if slots == 0 || allowed.len() < slots {
+        return Err(format!(
+            "CPU policy partition needs at least one allowed CPU per runner slot ({} CPU(s), {slots} slot(s))",
+            allowed.len()
+        ));
+    }
+    let base = allowed.len() / slots;
+    let extra = allowed.len() % slots;
+    let mut start = 0;
+    Ok((0..slots)
+        .map(|slot| {
+            let count = base + usize::from(slot < extra);
+            let cpus = allowed[start..start + count]
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            start += count;
+            cpus
+        })
+        .collect())
+}
+
+fn slot_cpu_sets(policy: CpuPolicy, slots: usize) -> Result<Vec<Option<String>>> {
+    match policy {
+        CpuPolicy::Shared => Ok(vec![None; slots]),
+        CpuPolicy::Partition => {
+            let status = std::fs::read_to_string("/proc/self/status")
+                .map_err(|error| format!("/proc/self/status: {error}"))?;
+            let allowed = status
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))
+                .ok_or_else(|| "Cpus_allowed_list is missing from /proc/self/status".to_string())?;
+            parse_cpu_list(allowed.trim())
+                .and_then(|cpus| partition_cpu_sets(&cpus, slots))
+                .map(|sets| sets.into_iter().map(Some).collect())
+        }
+    }
+}
+
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 type Result<T> = std::result::Result<T, String>;
@@ -107,6 +196,8 @@ fn run() -> Result<()> {
     }
     let config = RunnerConfig::from_env()?;
     let slots = concurrency()?;
+    let cpu_policy = cpu_policy()?;
+    let slot_cpus = slot_cpu_sets(cpu_policy, slots)?;
     let host = hostname()?;
     let lock = File::create(LOCK).map_err(|error| format!("{LOCK}: {error}"))?;
     lock.try_lock()
@@ -140,12 +231,14 @@ fn run() -> Result<()> {
                 .chain(leftovers.lines()),
         )?;
     }
-    eprintln!("mtm-gh-runner: {slots} slot(s)");
+    eprintln!("mtm-gh-runner: {slots} slot(s), CPU policy {cpu_policy:?}");
     scope(|threads| {
-        for slot in 0..slots {
+        for (slot, cpus) in slot_cpus.iter().enumerate() {
             let host = &host;
             let config = &config;
-            threads.spawn(move || serve(host, config, slot));
+            let cpus = cpus.as_deref();
+            eprintln!("mtm-gh-runner[{slot}]: CPUs {}", cpus.unwrap_or("shared"));
+            threads.spawn(move || serve(host, config, slot, cpus));
         }
     });
     Ok(())
@@ -174,9 +267,9 @@ fn concurrency() -> Result<usize> {
     Ok((cpus / 2).min(memory_gib / 8).max(1))
 }
 
-fn serve(host: &str, config: &RunnerConfig, slot: usize) {
+fn serve(host: &str, config: &RunnerConfig, slot: usize, cpus: Option<&str>) {
     while !STOPPING.load(Ordering::SeqCst) {
-        if let Err(error) = iteration(host, config, slot) {
+        if let Err(error) = iteration(host, config, slot, cpus) {
             eprintln!("mtm-gh-runner[{slot}]: {error}; retrying in 30s");
             for _ in 0..30 {
                 if STOPPING.load(Ordering::SeqCst) {
@@ -188,9 +281,9 @@ fn serve(host: &str, config: &RunnerConfig, slot: usize) {
     }
 }
 
-fn iteration(host: &str, config: &RunnerConfig, slot: usize) -> Result<()> {
+fn iteration(host: &str, config: &RunnerConfig, slot: usize, cpus: Option<&str>) -> Result<()> {
     let (id, jit) = jit_config(config, &format!("{host}-{slot}-{}", unix_seconds()))?;
-    let session = session(slot, &jit);
+    let session = session(slot, &jit, cpus);
     let _ = quiet(
         "gh",
         &[
@@ -244,29 +337,33 @@ fn jit_config(config: &RunnerConfig, name: &str) -> Result<(String, String)> {
     Ok((id.to_string(), jit.to_string()))
 }
 
-fn session(slot: usize, jit: &str) -> Result<()> {
+fn session(slot: usize, jit: &str, cpus: Option<&str>) -> Result<()> {
     let dind = dind(slot);
-    capture(
-        "docker",
-        [
-            "run",
-            "--detach",
-            "--privileged",
-            "--name",
-            &dind,
-            "--memory",
-            "2g",
-            "--cpu-shares",
-            CPU_SHARES,
-            "--volume",
-            &format!("{PREFIX}-docker-{slot}:/var/lib/docker"),
-            DIND,
-            "dockerd",
-            DIND_SOCKET,
-            "--host=tcp://127.0.0.1:2375",
-            "--tls=false",
-        ],
-    )?;
+    let docker_volume = format!("{PREFIX}-docker-{slot}:/var/lib/docker");
+    let mut dind_args = vec![
+        "run",
+        "--detach",
+        "--privileged",
+        "--name",
+        &dind,
+        "--memory",
+        "2g",
+        "--cpu-shares",
+        CPU_SHARES,
+    ];
+    if let Some(cpus) = cpus {
+        dind_args.extend(["--cpuset-cpus", cpus]);
+    }
+    dind_args.extend([
+        "--volume",
+        &docker_volume,
+        DIND,
+        "dockerd",
+        DIND_SOCKET,
+        "--host=tcp://127.0.0.1:2375",
+        "--tls=false",
+    ]);
+    capture("docker", dind_args)?;
     let ready = (0..60).any(|_| {
         let up = quiet("docker", &["exec", &dind, "docker", DIND_SOCKET, "info"]);
         if !up {
@@ -302,28 +399,37 @@ fn session(slot: usize, jit: &str) -> Result<()> {
     if STOPPING.load(Ordering::SeqCst) {
         return Ok(());
     }
+    let runner_name = runner(slot);
+    let network = format!("container:{dind}");
+    let cache_volume = format!("{PREFIX}-cache-{slot}:/opt/cache");
+    let mut runner_args = vec![
+        "run",
+        "--name",
+        &runner_name,
+        "--network",
+        &network,
+        "--volume",
+        &cache_volume,
+        "--memory",
+        "6g",
+        "--cpu-shares",
+        CPU_SHARES,
+    ];
+    if let Some(cpus) = cpus {
+        runner_args.extend(["--cpuset-cpus", cpus]);
+    }
+    runner_args.extend([
+        "--env",
+        "DOCKER_HOST=tcp://127.0.0.1:2375",
+        "--env",
+        "ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=0",
+        "--env",
+        "ACTIONS_RUNNER_INPUT_JITCONFIG",
+        IMAGE,
+        "/home/runner/run.sh",
+    ]);
     let status = Command::new("docker")
-        .args([
-            "run",
-            "--name",
-            &runner(slot),
-            "--network",
-            &format!("container:{dind}"),
-            "--volume",
-            &format!("{PREFIX}-cache-{slot}:/opt/cache"),
-            "--memory",
-            "6g",
-            "--cpu-shares",
-            CPU_SHARES,
-            "--env",
-            "DOCKER_HOST=tcp://127.0.0.1:2375",
-            "--env",
-            "ACTIONS_RUNNER_PRINT_LOG_TO_STDOUT=0",
-            "--env",
-            "ACTIONS_RUNNER_INPUT_JITCONFIG",
-            IMAGE,
-            "/home/runner/run.sh",
-        ])
+        .args(&runner_args)
         .env("ACTIONS_RUNNER_INPUT_JITCONFIG", jit)
         .process_group(0)
         .status()
@@ -376,7 +482,7 @@ fn unix_seconds() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::RunnerConfig;
+    use super::{CpuPolicy, RunnerConfig, parse_cpu_list, partition_cpu_sets, slot_cpu_sets};
 
     #[test]
     fn parses_repository_labels_and_group() {
@@ -398,5 +504,48 @@ mod tests {
     fn rejects_empty_labels_and_invalid_group() {
         assert!(RunnerConfig::parse("owner/repo", "linux,,x64", "1").is_err());
         assert!(RunnerConfig::parse("owner/repo", "linux", "0").is_err());
+    }
+
+    #[test]
+    fn defaults_to_shared_cpu_policy_and_accepts_partition() {
+        assert_eq!(CpuPolicy::parse(None).unwrap(), CpuPolicy::Shared);
+        assert_eq!(
+            CpuPolicy::parse(Some("partition")).unwrap(),
+            CpuPolicy::Partition
+        );
+        assert!(CpuPolicy::parse(Some("unlimited")).is_err());
+        assert_eq!(
+            slot_cpu_sets(CpuPolicy::Shared, 3).unwrap(),
+            vec![None, None, None]
+        );
+    }
+
+    #[test]
+    fn parses_allowed_cpu_ranges_and_rejects_invalid_lists() {
+        assert_eq!(parse_cpu_list("2-4,8,10-11").unwrap(), [2, 3, 4, 8, 10, 11]);
+        for invalid in ["", "2,,4", "5-3", "2-4,4"] {
+            assert!(
+                parse_cpu_list(invalid).is_err(),
+                "unexpectedly accepted {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn partitions_allowed_cpus_evenly_for_dynamic_slot_counts() {
+        assert_eq!(
+            partition_cpu_sets(&(0..16).collect::<Vec<_>>(), 4).unwrap(),
+            vec!["0,1,2,3", "4,5,6,7", "8,9,10,11", "12,13,14,15"]
+        );
+        assert_eq!(
+            partition_cpu_sets(&[2, 4, 6, 8, 10], 3).unwrap(),
+            vec!["2,4", "6,8", "10"]
+        );
+    }
+
+    #[test]
+    fn rejects_more_runner_slots_than_allowed_cpus() {
+        assert!(partition_cpu_sets(&[0, 2, 4], 4).is_err());
+        assert!(partition_cpu_sets(&[0, 2, 4], 0).is_err());
     }
 }
