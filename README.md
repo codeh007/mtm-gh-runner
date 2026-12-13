@@ -8,7 +8,7 @@ Start one foreground runner for your repository. Press Ctrl+C to stop.
 
 ```sh
 export MTM_GH_RUNNER_REPOSITORY=codeh007/gomtm \
-export MTM_GH_RUNNER_CONCURRENCY=4 \
+export MTM_GH_RUNNER_CONCURRENCY=6 \
 && curl -fsSL https://github.com/codeh007/mtm-gh-runner/releases/latest/download/start.sh | bash
 ```
 
